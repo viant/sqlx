@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/viant/sqlx/option"
 	"github.com/viant/tagly/format/text"
+	"strings"
 
 	"github.com/viant/structology"
 	"github.com/viant/xunsafe"
@@ -19,12 +20,21 @@ type JSONEncodedValue struct {
 }
 
 func (j *JSONEncodedValue) Value() (driver.Value, error) {
-	marshal, err := json.Marshal(j.Val)
+	marshal, err := j.MarshalJSON()
 	if err != nil {
 		return nil, err
 	}
 
 	return string(marshal), nil
+}
+
+// MarshalJSON preserves the encoded value for drivers with a native JSON type.
+// Value continues to provide text for database/sql drivers using scalar values.
+func (j *JSONEncodedValue) MarshalJSON() ([]byte, error) {
+	if j == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(j.Val)
 }
 
 func (j *JSONEncodedValue) Scan(v interface{}) error {
@@ -180,6 +190,15 @@ func ExtractColumnNames(recordType reflect.Type) []string {
 }
 
 func fieldGetter(tag *Tag, field *xunsafe.Field, recordType reflect.Type) (xunsafe.Getter, error) {
+	if tag != nil && (tag.Encoding == "" || tag.Encoding == EncodingRAW) {
+		switch strings.ToUpper(tag.DataType) {
+		case "DATE", "TIME", "DATETIME", "TIMESTAMP":
+			return func(pointer unsafe.Pointer) interface{} {
+				return &TypedValue{Type: tag.DataType, Val: field.Addr(pointer)}
+			}, nil
+		}
+	}
+
 	if tag == nil || tag.Encoding == "" || tag.Encoding == EncodingRAW {
 		return field.Addr, nil
 	}

@@ -173,6 +173,7 @@ func (s *Service) ensureSession(record interface{}, batchSize int) (*session, er
 		}, nil
 	}
 	result := &session{
+		db:        s.db,
 		rType:     rType,
 		Config:    s.Config,
 		batchSize: batchSize,
