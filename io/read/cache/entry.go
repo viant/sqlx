@@ -20,6 +20,7 @@ type Entry struct {
 	ReadCloser        *ReadCloser
 	Refresh           bool
 	index             int
+	readErr           error
 	RowAdded          bool
 	ScanTypes         *ScanTypeHolder // invocation-local destination types, never persisted
 	Windowed          bool            // native indexed source already applied the matcher window
@@ -28,8 +29,17 @@ type Entry struct {
 func (e *Entry) Next() bool {
 	line, err := ReadLine(e.ReadCloser)
 	e.Data = line
+	e.readErr = err
 
 	return err == nil
+}
+
+// Err returns the error that stopped iteration, excluding normal end of input.
+func (e *Entry) Err() error {
+	if e.readErr == goIo.EOF {
+		return nil
+	}
+	return e.readErr
 }
 
 func (e *Entry) Has() bool {

@@ -19,24 +19,12 @@ import (
 )
 
 func TestNativeAerospikeCreationRefreshAndExpiry(t *testing.T) {
-	endpoint := os.Getenv("DATLY_TEST_AEROSPIKE")
-	if endpoint == "" {
-		t.Skip("set DATLY_TEST_AEROSPIKE to a dedicated test instance")
-	}
-	u, err := url.Parse(endpoint)
-	require.NoError(t, err)
-	port, err := strconv.Atoi(u.Port())
-	require.NoError(t, err)
-	policy := as.NewClientPolicy()
-	policy.Timeout = time.Second
-	client, err := as.NewClientWithPolicy(policy, u.Hostname(), port)
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
+	client, namespace := dedicatedCacheServer(t)
 	for _, grouped := range []bool{false, true} {
 		t.Run(map[bool]string{false: "query", true: "indexed"}[grouped], func(t *testing.T) {
 			ctx := context.Background()
 			h := sqlite.New(t, "CREATE TABLE items(id INTEGER,name TEXT)", "INSERT INTO items VALUES(1,'before')")
-			c, err := New(strings.TrimPrefix(u.Path, "/"), "sqlx_cache_metrics_test", client, 2)
+			c, err := New(namespace, "sqlx_cache_metrics_test", client, 2)
 			require.NoError(t, err)
 			c.identityPrefix = uuid.NewString() + "/"
 			var lazy, warm atomic.Int64
@@ -116,4 +104,22 @@ func TestNativeAerospikeCreationRefreshAndExpiry(t *testing.T) {
 			require.Equal(t, expectedWarm, warm.Load())
 		})
 	}
+}
+
+func dedicatedCacheServer(t *testing.T) (*as.Client, string) {
+	t.Helper()
+	endpoint := os.Getenv("DATLY_TEST_AEROSPIKE")
+	if endpoint == "" {
+		t.Skip("set DATLY_TEST_AEROSPIKE to a dedicated test instance")
+	}
+	u, err := url.Parse(endpoint)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	policy := as.NewClientPolicy()
+	policy.Timeout = time.Second
+	client, err := as.NewClientWithPolicy(policy, u.Hostname(), port)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	return client, strings.TrimPrefix(u.Path, "/")
 }

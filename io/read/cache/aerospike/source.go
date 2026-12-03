@@ -17,7 +17,7 @@ type Source struct {
 }
 
 func (s *Source) Err() error {
-	return nil
+	return s.entry.Err()
 }
 
 func (s *Source) ConvertColumns() ([]io.Column, error) {

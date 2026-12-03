@@ -95,7 +95,11 @@ func (r *Reader) ensureReader() error {
 
 func (r *Reader) dataContent() ([]byte, error) {
 	if data, ok := r.record.Bins[compDataBin]; ok {
-		return uncompress(data.([]byte))
+		compressed, ok := data.([]byte)
+		if !ok {
+			return nil, fmt.Errorf("unexpected compressed cache value type %T", data)
+		}
+		return uncompress(compressed)
 	}
 
 	data := r.record.Bins[dataBin]

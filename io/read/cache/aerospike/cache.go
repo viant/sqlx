@@ -44,7 +44,7 @@ const (
 	completeBin     = "Complete"
 )
 
-var cachedBins = []string{createdBin, expiryBin, typesBin, argsBin, sqlBin, dataBin, fieldsBin, storedFieldsBin, compDataBin, completeBin}
+var cachedBins = []string{createdBin, expiryBin, typesBin, argsBin, sqlBin, dataBin, fieldsBin, storedFieldsBin, compDataBin, childBin, completeBin}
 
 type (
 	Cache struct {
@@ -485,6 +485,19 @@ func (a *Cache) AddValues(ctx context.Context, entry *cache.Entry, values []inte
 }
 
 func (a *Cache) Get(ctx context.Context, SQL string, args []interface{}, options ...interface{}) (*cache.Entry, error) {
+	return a.readEntry(ctx, SQL, args, false, options...)
+}
+
+// Lookup replays an existing native entry without acquiring a writer or
+// invalidating a record. The SQLX reader translates a nil entry to cache.ErrMiss.
+func (a *Cache) Lookup(ctx context.Context, SQL string, args []interface{}, options ...interface{}) (*cache.Entry, error) {
+	return a.readEntry(ctx, SQL, args, true, options...)
+}
+
+func (a *Cache) readEntry(ctx context.Context, SQL string, args []interface{}, readOnly bool, options ...interface{}) (*cache.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var query *cache.ParmetrizedQuery
 	var cacheStats *cache.Stats
 	var refresh bool
@@ -496,6 +509,9 @@ func (a *Cache) Get(ctx context.Context, SQL string, args []interface{}, options
 			cacheStats = actual
 		case cache.Refresh:
 			refresh = bool(actual)
+			if readOnly && refresh {
+				return nil, fmt.Errorf("read-only cache lookup cannot refresh")
+			}
 		}
 	}
 
@@ -508,14 +524,32 @@ func (a *Cache) Get(ctx context.Context, SQL string, args []interface{}, options
 	}
 
 	if a.failureHandler != nil && a.failureHandler.IsProbing() {
+		cacheStats.FoundLazy, cacheStats.FoundWarmup = false, false
 		cacheStats.ErrorType = cache.ErrorTypeCurrentlyNotAvailable
+		if readOnly {
+			cacheStats.ErrorCode = types.SERVER_NOT_AVAILABLE
+			return nil, types.ErrServerNotAvailable
+		}
 		return nil, nil
 	}
-	return a.get(ctx, SQL, args, query, cacheStats, refresh)
+	return a.get(ctx, SQL, args, query, cacheStats, refresh, readOnly)
 }
 
-func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columnsInMatcher *cache.ParmetrizedQuery, cacheStats *cache.Stats, refresh bool) (*cache.Entry, error) {
+func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columnsInMatcher *cache.ParmetrizedQuery, cacheStats *cache.Stats, refresh, readOnly bool) (*cache.Entry, error) {
 	lazyMatch, warmupMatch, err := a.readRecords(SQL, args, columnsInMatcher, cacheStats)
+	// Existing exact entries can represent zero binds as either null (lazy)
+	// or [] (prewarmed). Try the alternate key only after an exact lookup miss.
+	if readOnly && err == nil && ctx.Err() == nil && columnsInMatcher == nil && len(args) == 0 && !lazyMatch.hasKey {
+		if args == nil {
+			args = []interface{}{}
+		} else {
+			args = nil
+		}
+		lazyMatch, _, err = a.readRecords(SQL, args, nil, cacheStats)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if refresh {
 		if lazyMatch == nil {
 			return nil, err
@@ -538,9 +572,19 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 		}
 	}
 	a.updateCacheStats(lazyMatch, warmupMatch, cacheStats)
-	cacheStats.ErrorType, cacheStats.ErrorCode, err = a.findActualError(err)
+	backendErr := err
+	cacheStats.ErrorType, cacheStats.ErrorCode, err = a.findActualError(backendErr)
+	if readOnly && backendErr != nil {
+		// Read-through can bypass certain provider errors. A strict lookup
+		// must preserve them so an outage is distinguishable from a miss.
+		return nil, backendErr
+	}
 	if cacheStats.ErrorCode != types.OK && !cacheStats.FoundAny() || err != nil {
 		return nil, err
+	}
+
+	if readOnly && !cacheStats.FoundAny() {
+		return nil, nil
 	}
 
 	jsonEncodedArgs, err := json.Marshal(args)
@@ -550,6 +594,7 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 
 	expiryDuration := time.Second * time.Duration(a.timeToLiveInSec)
 	anEntry := &cache.Entry{
+		ReadOnly: readOnly,
 		Meta: cache.Meta{
 			SQL:          SQL,
 			Args:         jsonEncodedArgs,
@@ -596,6 +641,16 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 	}
 	anEntry.Windowed = cacheStats.Type == cache.TypeReadMulti && (columnsInMatcher == nil || len(columnsInMatcher.ByColumns) == 0)
 
+	if readOnly {
+		if err := ctx.Err(); err != nil {
+			_ = anEntry.Close()
+			return nil, err
+		}
+		if !anEntry.Has() {
+			return nil, nil
+		}
+		return anEntry, nil
+	}
 	return anEntry, a.updateWriter(anEntry, lazyMatch, SQL, jsonEncodedArgs, cacheStats)
 }
 
@@ -695,10 +750,10 @@ func exactProjectionMismatch(storedFields []cache.ProjectionField, requestedFiel
 }
 
 func (a *Cache) updateCacheStats(fullMatch *RecordMatched, columnsInMatch *RecordMatched, cacheStats *cache.Stats) {
-	if fullMatch.hasKey {
+	if fullMatch != nil && fullMatch.hasKey {
 		cacheStats.Key = fullMatch.keyValue
 	}
-	if fullMatch.key != nil {
+	if fullMatch != nil && fullMatch.key != nil {
 		cacheStats.Dataset = fullMatch.key.SetName()
 		cacheStats.Namespace = fullMatch.key.Namespace()
 	}
@@ -733,6 +788,13 @@ func (a *Cache) findActualError(err error) (string, types.ResultCode, error) {
 }
 
 func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.ParmetrizedQuery, stats *cache.Stats) (lazyMatch *RecordMatched, warmupMatch *RecordMatched, err error) {
+	if query == nil {
+		match, err := a.readRecord(SQL, args, nil)
+		if a.isKeyNotFoundErr(err) {
+			err = nil
+		}
+		return match, nil, err
+	}
 	var errors = make([]error, 2)
 	wg := sync.WaitGroup{}
 
@@ -744,9 +806,6 @@ func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.Parmetr
 
 	go func(query *cache.ParmetrizedQuery) {
 		defer wg.Done()
-		if query == nil {
-			return
-		}
 		identitySQL, identityArgs, identityArgsMarshal, meta, e := query.WarmupIdentityResolved()
 		if e != nil {
 			errors[1] = e
@@ -882,6 +941,9 @@ func (a *Cache) Close(ctx context.Context, entry *cache.Entry) error {
 }
 
 func (a *Cache) Delete(ctx context.Context, entry *cache.Entry) error {
+	if entry.ReadOnly {
+		return entry.Close()
+	}
 	key, err := a.key(entry.Id)
 	if err != nil {
 		return err
@@ -1260,10 +1322,11 @@ func (a *Cache) updateLazyMatchEntry(ctx context.Context, anEntry *cache.Entry, 
 	}
 
 	if !a.recordMatches(match.record, SQL, jsonEncodedArgs) {
-		if match.record != nil {
+		if match.record != nil && !anEntry.ReadOnly {
 			_ = a.Delete(ctx, anEntry)
 		}
-
+		match.record = nil
+		stats.FoundLazy = false
 		return nil
 	}
 
