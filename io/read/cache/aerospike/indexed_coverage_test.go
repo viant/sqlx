@@ -49,24 +49,7 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 			_, err = db.Exec("INSERT INTO facts VALUES(1,10),(1,11),(2,20)")
 			require.NoError(t, err)
 
-			var mu sync.Mutex
-			records := map[string]as.BinMap{}
-			native := &Cache{namespace: "fixture", set: "indexed_coverage", timeToLiveInSec: 60}
-			native.putFn = func(key *as.Key, bins as.BinMap) error {
-				mu.Lock()
-				defer mu.Unlock()
-				records[key.String()] = cloneBinMap(bins)
-				return nil
-			}
-			native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				record, ok := records[key.String()]
-				if !ok {
-					return nil, types.NewAerospikeError(types.KEY_NOT_FOUND_ERROR)
-				}
-				return &as.Record{Bins: cloneBinMap(record)}, nil
-			}
+			native, records := indexedFixtureCache()
 			const identitySQL = "SELECT campaign_id,amount FROM facts ORDER BY campaign_id,amount"
 			warmupSQL := identitySQL
 			if test.partial {
@@ -76,11 +59,7 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 			require.NoError(t, err)
 			markerKey, err := native.key(result.MarkerKey)
 			require.NoError(t, err)
-			wantComplete := 1
-			if test.partial {
-				wantComplete = 0
-			}
-			require.Equal(t, wantComplete, records[markerKey.String()][completeBin])
+			require.Equal(t, !test.partial, isCompleteWarmup(records[markerKey.String()][completeBin]))
 			if test.missingCompleteness {
 				delete(records[markerKey.String()], completeBin)
 			}
@@ -119,4 +98,32 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 type coverageRow struct {
 	CampaignID int `sqlx:"campaign_id"`
 	Amount     int `sqlx:"amount"`
+}
+
+func indexedFixtureCache() (*Cache, map[string]as.BinMap) {
+	var mu sync.Mutex
+	records := map[string]as.BinMap{}
+	native := &Cache{namespace: "fixture", set: "indexed_coverage", timeToLiveInSec: 60}
+	native.putFn = func(key *as.Key, bins as.BinMap) error {
+		mu.Lock()
+		defer mu.Unlock()
+		records[key.String()] = cloneBinMap(bins)
+		return nil
+	}
+	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		record, ok := records[key.String()]
+		if !ok {
+			return nil, types.NewAerospikeError(types.KEY_NOT_FOUND_ERROR)
+		}
+		selected := as.BinMap{}
+		for _, name := range bins {
+			if value, ok := record[name]; ok {
+				selected[name] = value
+			}
+		}
+		return &as.Record{Bins: selected}, nil
+	}
+	return native, records
 }

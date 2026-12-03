@@ -91,6 +91,18 @@ func TestParmetrizedQueryWarmupIdentity_DerivesWarmupIdentityFromSimpleByPredica
 	}
 }
 
+func TestDerivedWarmupIdentityPreservesOwnerComments(t *testing.T) {
+	const owner = "-- tenant namespace\n/* data revision: 2 */"
+	query := &ParmetrizedQuery{
+		SQL:  owner + "\nSELECT id FROM facts WHERE scope = ? AND id = ?",
+		Args: []interface{}{"scope-a", 1}, By: "id",
+	}
+	sql, args, _, meta, err := query.WarmupIdentityResolved()
+	if err != nil || meta.Source != "heuristic" || !strings.HasPrefix(sql, owner+"\n") || len(args) != 1 || args[0] != "scope-a" {
+		t.Fatalf("derived SQL=%q args=%v meta=%+v err=%v", sql, args, meta, err)
+	}
+}
+
 func TestParmetrizedQueryWarmupIdentity_DerivesWarmupIdentityFromSimpleByInPredicate(t *testing.T) {
 	query := &ParmetrizedQuery{
 		By:   "item_id",

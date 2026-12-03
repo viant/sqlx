@@ -458,6 +458,10 @@ func TestCacheIndexBy_MarkerWriteFailureDoesNotCountMarker(t *testing.T) {
 	if markerWrites != 1 {
 		t.Fatalf("expected one marker write attempt, got %d", markerWrites)
 	}
+	count, err := aCache.IndexBy(context.Background(), db, "order_id", "SELECT order_id, name FROM metrics", nil)
+	if !errors.Is(err, markerErr) || count != 1 {
+		t.Fatalf("IndexBy counted a failed marker publication: count=%d err=%v", count, err)
+	}
 }
 
 func TestCacheIndexBy_LegacyCountIncludesMarkerForIndexedWarmup(t *testing.T) {

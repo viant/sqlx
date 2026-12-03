@@ -7,6 +7,7 @@ import (
 	"github.com/aerospike/aerospike-client-go/types"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/require"
+	"github.com/viant/sqlx/io"
 	"github.com/viant/sqlx/io/read"
 	"github.com/viant/sqlx/io/read/cache"
 	"path/filepath"
@@ -121,11 +122,19 @@ func TestScalarWarmupCompositeReplay(t *testing.T) {
 			if publication == "unknown" {
 				delete(records[markerKey.String()], completeBin)
 			} else {
-				wantMarker := 1
-				if publication == "partial" {
-					wantMarker = 0
-				}
-				require.Equal(t, wantMarker, records[markerKey.String()][completeBin])
+				require.Equal(t, publication != "partial", isCompleteWarmup(records[markerKey.String()][completeBin]))
+			}
+			// Legacy complete markers point directly to groups under WarmupKey.
+			if publication == "legacy_bool" || publication == "int64" {
+				rows, err := db.Query(scalarCompositeSQL)
+				require.NoError(t, err)
+				columns, err := rows.ColumnTypes()
+				require.NoError(t, err)
+				fields, err := cache.ColumnsToFields(io.TypesToColumns(columns))
+				require.NoError(t, err)
+				_, err = native.fetchAndIndexValues(context.Background(), fields, "campaign_id", rows, false, result.WarmupKey, nil)
+				rows.Close()
+				require.NoError(t, err)
 			}
 			switch publication {
 			case "legacy_bool":

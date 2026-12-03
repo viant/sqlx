@@ -71,7 +71,7 @@ func (a *Cache) IndexBy(ctx context.Context, db *sql.DB, column, SQL string, arg
 		return 0, err
 	}
 	count := result.GroupsWritten
-	if column != "" {
+	if column != "" && err == nil {
 		count++
 	}
 	return count, err
@@ -141,29 +141,38 @@ func (a *Cache) IndexByWithResult(ctx context.Context, db *sql.DB, column, SQL s
 		return nil, err
 	}
 	metaBin := a.metaBin(identitySQL, argsStringified, fieldsStringified, storedFieldsStringified, column)
-	// The native v4 Aerospike client cannot encode a bool bin. Completeness is
-	// cache metadata, not row data; persist it as a portable integer marker.
+	// A fill owns its groups until the marker publishes their generation. Readers
+	// already holding the previous marker can finish against the previous groups.
+	groupURL := URL
 	metaBin[completeBin] = 0
-	if complete {
+	if column != "" {
+		generation := uuid.NewString()
+		groupURL += "#" + generation
+		if complete {
+			// Older readers treat this marker as a miss. They must not read
+			// legacy group addresses after a new snapshot has been published.
+			metaBin[completeBin] = generation
+		}
+	} else if complete {
 		metaBin[completeBin] = 1
 	}
 
-	inserted, err := a.fetchAndIndexValues(ctx, fields, column, rows, isOrdered, URL, metaBin)
+	inserted, err := a.fetchAndIndexValues(ctx, fields, column, rows, isOrdered, groupURL, metaBin)
+	result.GroupsWritten = inserted
 	if err != nil {
-		result.GroupsWritten = inserted
 		return result, err
 	}
 
 	if column != "" {
-		if err = a.putRowMarker(URL, column, metaBin); err != nil {
-			result.GroupsWritten = inserted
+		if err = ctx.Err(); err != nil {
 			return result, err
 		}
-		result.GroupsWritten = inserted
+		if err = a.putRowMarker(URL, column, metaBin); err != nil {
+			return result, err
+		}
 		a.RecordCreationContext(ctx, cache.CreationWarmup, inserted+1)
 		return result, nil
 	}
-	result.GroupsWritten = inserted
 	a.RecordCreationContext(ctx, cache.CreationWarmup, 1)
 	return result, nil
 }
@@ -747,21 +756,21 @@ func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.Parmetr
 		if query.By != "" {
 			identitySQL, identityArgsMarshal, canonicalization = canonicalWarmupIdentity(identitySQL, identityArgsMarshal)
 		}
-		if warmupURL, urlErr := a.identityURL(identitySQL, identityArgs, identityArgsMarshal); urlErr == nil {
-			if stats != nil {
-				stats.WarmupKey = warmupURL
-				if query.By != "" {
-					stats.MarkerKey = a.columnURL(warmupURL, query.By)
-				}
-			}
-			a.logWarmupIdentityResolved("read_lookup", query.By, warmupURL, identitySQL, identityArgsMarshal, canonicalization, meta)
-		}
 		if query.By == "" {
 			warmupMatch, errors[1] = a.readRecord(identitySQL, identityArgs, identityArgsMarshal)
 		} else {
 			warmupMatch, errors[1] = a.readRecord(identitySQL, identityArgs, identityArgsMarshal, func(aKey string) (string, error) {
 				return a.columnURL(aKey, query.By), nil
 			})
+		}
+		if warmupMatch != nil {
+			if stats != nil {
+				stats.WarmupKey = warmupMatch.baseURL
+				if query.By != "" {
+					stats.MarkerKey = warmupMatch.keyValue
+				}
+			}
+			a.logWarmupIdentityResolved("read_lookup", query.By, warmupMatch.baseURL, identitySQL, identityArgsMarshal, canonicalization, meta)
 		}
 	}(query)
 	wg.Wait()
@@ -810,6 +819,7 @@ func (a *Cache) readRecord(SQL string, args []interface{}, argsMarshal []byte, k
 		keyValue: keyValue,
 		hasKey:   err == nil,
 		baseURL:  warmupURL,
+		sql:      SQL,
 		args:     argsMarshal,
 	}, err
 }
@@ -1054,7 +1064,7 @@ func canonicalWarmupSQL(SQL string) (string, bool, string) {
 	if err != nil || parsed == nil {
 		return "", false, "fallback_parse_error"
 	}
-	return normalizeWarmupSQLWhitespace(sqlparser.Stringify(parsed)), true, "applied"
+	return cache.PreserveSQLPrefix(SQL, normalizeWarmupSQLWhitespace(sqlparser.Stringify(parsed))), true, "applied"
 }
 
 func normalizeWarmupSQLWhitespace(SQL string) string {
@@ -1279,29 +1289,12 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 		return nil
 	}
 
-	identitySQL, _, identityArgsMarshal, err := matcher.WarmupIdentity()
-	if err != nil {
-		return err
-	}
-	if matcher.By != "" {
-		identitySQL, identityArgsMarshal, _ = canonicalWarmupIdentity(identitySQL, identityArgsMarshal)
-	}
-	warmupURL, markerKey := "", ""
-	if identityURL, err := a.identityURL(identitySQL, nil, identityArgsMarshal); err == nil {
-		warmupURL = identityURL
-		if matcher.By != "" {
-			markerKey = a.columnURL(identityURL, matcher.By)
-		}
-	}
-
 	if match == nil || !match.hasKey {
-		a.logWarmupFailure(matcher.By, warmupURL, markerKey, "marker_miss")
+		a.logWarmupFailure(matcher.By, stats.WarmupKey, stats.MarkerKey, "marker_miss")
 		return nil
 	}
-
-	markerKey = match.keyValue
-	warmupURL = match.baseURL
-	if !a.recordMatches(match.record, identitySQL, identityArgsMarshal) {
+	warmupURL, markerKey := match.baseURL, match.keyValue
+	if !a.recordMatches(match.record, match.sql, match.args) {
 		a.logWarmupFailure(matcher.By, warmupURL, markerKey, "marker_identity_mismatch")
 		return nil
 	}
@@ -1310,7 +1303,8 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 	if err != nil {
 		return err
 	}
-	if (matcher.By != "" || scalarComposite) && !isCompleteWarmup(match.record.Bins[completeBin]) {
+	marker := match.record.Bins[completeBin]
+	if (matcher.By != "" || scalarComposite) && !isCompleteWarmup(marker) {
 		// An incomplete dataset proves neither empty missing groups nor complete
 		// populated groups. Legacy markers must be rewarmed before indexed reuse.
 		a.logWarmupFailure(matcher.By, warmupURL, markerKey, "marker_incomplete")
@@ -1329,6 +1323,11 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 		stats.RecordsCounter = 1
 		stats.Key = match.keyValue
 		return nil
+	}
+
+	groupURL := warmupURL
+	if generation, ok := marker.(string); ok {
+		groupURL += "#" + generation
 	}
 
 	// IN is a membership predicate: duplicate keys must not duplicate rows.
@@ -1352,7 +1351,7 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 	for i, value := range values {
 		go func(index int, value interface{}) {
 			defer pending.Done()
-			readers[index].reader, readers[index].err = a.newReader(lookup, warmupURL, value)
+			readers[index].reader, readers[index].err = a.newReader(lookup.By, groupURL, value)
 		}(i, value)
 	}
 	pending.Wait()
@@ -1384,11 +1383,12 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 	return nil
 }
 
-// isCompleteWarmup accepts the native integer marker and legacy Boolean
-// markers. Missing, partial or malformed metadata must never prove a complete
-// indexed dataset for replay.
+// Complete indexed snapshots carry their publication UUID. Legacy complete
+// markers address groups by the logical warmup URL alone.
 func isCompleteWarmup(value interface{}) bool {
 	switch actual := value.(type) {
+	case string:
+		return len(actual) == 36 && uuid.Validate(actual) == nil
 	case int:
 		return actual == 1
 	case int64:
@@ -1422,32 +1422,18 @@ func (a *Cache) updateWriter(anEntry *cache.Entry, fullMatch *RecordMatched, SQL
 	return nil
 }
 
-func (a *Cache) newReader(matcher *cache.ParmetrizedQuery, warmupURL string, columnValue interface{}) (*Reader, error) {
+func (a *Cache) newReader(column, groupURL string, columnValue interface{}) (*Reader, error) {
 	valueMarshal, err := json.Marshal(columnValue)
 	if err != nil {
 		return nil, err
 	}
-
-	actualKeyValue := warmupURL
-	if actualKeyValue == "" {
-		identitySQL, identityArgs, args, err := matcher.WarmupIdentity()
-		if err != nil {
-			return nil, err
-		}
-		identitySQL, args, _ = canonicalWarmupIdentity(identitySQL, args)
-		actualKeyValue, err = a.identityURL(identitySQL, identityArgs, args)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	actualKeyValue = a.columnValueURL(matcher.By, valueMarshal, actualKeyValue)
+	actualKeyValue := a.columnValueURL(column, valueMarshal, groupURL)
 	aKey, err := a.key(actualKeyValue)
 	if err != nil {
 		return nil, err
 	}
 
-	record, err := a.getRecord(aKey, cachedBins...)
+	record, err := a.getRecord(aKey, indexedReadBins()...)
 	if a.isKeyNotFoundErr(err) {
 		return nil, nil
 	} else if err != nil {

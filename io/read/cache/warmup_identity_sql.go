@@ -3,11 +3,13 @@ package cache
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/viant/sqlparser"
 	"github.com/viant/sqlparser/expr"
 	"github.com/viant/sqlparser/node"
 	"github.com/viant/sqlparser/query"
+	"github.com/viant/sqlparser/source"
 )
 
 type warmupAndTerm struct {
@@ -116,7 +118,24 @@ func deriveWarmupIdentityFromSQL(SQL string, args []interface{}, by string) (str
 		}
 	}
 
-	return sqlparser.Stringify(parsed), removeArgsRange(args, selectorArgStart, selectorArgCount), true, "applied"
+	return PreserveSQLPrefix(SQL, sqlparser.Stringify(parsed)), removeArgsRange(args, selectorArgStart, selectorArgCount), true, "applied"
+}
+
+// PreserveSQLPrefix carries leading SQL comments through AST serialization.
+// Callers may use these comments to namespace or invalidate a cache identity.
+func PreserveSQLPrefix(original, rendered string) string {
+	text := strings.TrimSpace(original)
+	rest := text
+	end := 0
+	for strings.HasPrefix(rest, "/*") || strings.HasPrefix(rest, "--") {
+		_, size, _ := source.ProtectedRangeAt(rest, 0)
+		end = len(text) - len(rest) + size
+		rest = strings.TrimLeftFunc(rest[size:], unicode.IsSpace)
+	}
+	if end == 0 {
+		return rendered
+	}
+	return text[:end] + "\n" + rendered
 }
 
 func hasNestedLogicalBinary(n node.Node) bool {

@@ -109,10 +109,8 @@ func TestNativeScalarWarmupMarkerReplay(t *testing.T) {
 			require.NoError(t, err)
 			native.identityPrefix = uuid.NewString() + "/"
 			SQL := scalarCompositeSQL
-			want := 1
 			if partial {
 				SQL += " LIMIT 100"
-				want = 0
 			}
 			result, err := native.IndexByWithResult(context.Background(), db, "campaign_id", SQL, nil, &cache.ParmetrizedQuery{SQL: SQL, IdentitySQL: scalarCompositeSQL, IdentityArgs: []any{}})
 			require.NoError(t, err)
@@ -120,7 +118,7 @@ func TestNativeScalarWarmupMarkerReplay(t *testing.T) {
 			require.NoError(t, err)
 			record, err := client.Get(nil, key, completeBin)
 			require.NoError(t, err)
-			require.Equal(t, want, record.Bins[completeBin])
+			require.Equal(t, !partial, isCompleteWarmup(record.Bins[completeBin]))
 			_, err = db.Exec("DROP TABLE facts")
 			require.NoError(t, err)
 			rows, stats, err := scalarCompositeRead(t, db, native, scalarCompositeMatcher())

@@ -8,5 +8,6 @@ type RecordMatched struct {
 	keyValue string
 	hasKey   bool
 	baseURL  string
+	sql      string
 	args     []byte
 }
