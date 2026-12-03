@@ -1,6 +1,8 @@
 package read
 
 import (
+	"encoding/json"
+	"fmt"
 	"github.com/viant/sqlx/io"
 	"github.com/viant/sqlx/types"
 	"github.com/viant/xunsafe"
@@ -44,12 +46,35 @@ func (m *Mapper) MapToSQLRow(target interface{}) ([]interface{}, error) {
 	for i, mapped := range m.fields {
 		m.record[i] = scanDestination(mapped, ptr)
 		if mapped.Tag.Encoding == io.EncodingJSON {
-			m.record[i] = &io.JSONEncodedValue{Val: mapped.Addr(ptr)}
+			m.record[i] = &jsonScanValue{JSONEncodedValue: io.JSONEncodedValue{Val: mapped.Addr(ptr)}}
 		} else if mapped.Tag.Encoding == io.EncodingCSV {
 			m.record[i] = &io.CSVEncodedValue{Val: mapped.Addr(ptr)}
 		}
 	}
 	return m.record, nil
+}
+
+// jsonScanValue keeps the reader cache's Val envelope independent of the
+// native driver's JSON representation. Keep the payload typed only at Scan.
+type jsonScanValue struct {
+	io.JSONEncodedValue
+}
+
+func (v *jsonScanValue) MarshalJSON() ([]byte, error) {
+	type envelope io.JSONEncodedValue
+	return json.Marshal((*envelope)(&v.JSONEncodedValue))
+}
+
+func (v *jsonScanValue) UnmarshalJSON(data []byte) error {
+	var envelope struct{ Val json.RawMessage }
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return err
+	}
+	if len(envelope.Val) == 0 {
+		return fmt.Errorf("missing Val in cached JSON envelope")
+	}
+	v.Val = envelope.Val
+	return nil
 }
 
 func scanDestination(field io.Field, pointer unsafe.Pointer) interface{} {
