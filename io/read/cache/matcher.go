@@ -95,6 +95,12 @@ type (
 	}
 )
 
+// PublicationOnly reports whether an independent-key lookup can use just the
+// generation marker and its scalar groups. Ordinary Get callers ignore it.
+func (m *ParmetrizedQuery) PublicationOnly() bool {
+	return m != nil && m.Coverage != nil && m.By != "" && len(m.ByColumns) == 0 && len(m.In) > 0 && m.Offset == 0 && m.Limit == 0
+}
+
 func (s *Stats) Init() {
 	s.CreatedTime = nil
 	s.ExpiryTime = nil

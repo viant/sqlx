@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	as "github.com/aerospike/aerospike-client-go"
@@ -148,10 +149,16 @@ func TestPartialLookupPinsCoverageAndRowsToOneGeneration(t *testing.T) {
 	}
 	get := native.getRecordFn
 	var once sync.Once
+	var markerReads, groupReads, otherReads atomic.Int32
 	var publishErr error
 	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
 		if strings.HasPrefix(key.Value().String(), "campaign_id#\"") {
+			groupReads.Add(1)
 			once.Do(func() { publishErr = publish(2, 3) })
+		} else if strings.HasPrefix(key.Value().String(), "campaign_id#") {
+			markerReads.Add(1)
+		} else {
+			otherReads.Add(1)
 		}
 		return get(key, bins...)
 	}
@@ -160,6 +167,9 @@ func TestPartialLookupPinsCoverageAndRowsToOneGeneration(t *testing.T) {
 	require.NoError(t, publishErr)
 	require.Equal(t, []coverageRow{{1, 10}}, rows)
 	require.Equal(t, []any{1, 2}, coverage.Values)
+	require.EqualValues(t, 1, markerReads.Load())
+	require.EqualValues(t, 3, groupReads.Load())
+	require.Zero(t, otherReads.Load(), "a publication lookup must not read the lazy key")
 	old := coverage.Generation
 	native.getRecordFn = get
 	db.Exec(t, "DROP TABLE facts")

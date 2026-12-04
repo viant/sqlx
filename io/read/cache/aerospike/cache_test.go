@@ -1169,7 +1169,7 @@ func TestCacheReadRecords_PopulatesWarmupStatsOnMarkerMiss(t *testing.T) {
 		return nil, types.NewAerospikeError(types.KEY_NOT_FOUND_ERROR)
 	}
 
-	_, _, err := aCache.readRecords("SELECT * FROM lazy WHERE id = ?", []interface{}{1}, matcher, stats)
+	_, _, err := aCache.readRecords("SELECT * FROM lazy WHERE id = ?", []interface{}{1}, matcher, stats, false)
 	if err != nil {
 		t.Fatalf("readRecords() error = %v", err)
 	}
@@ -1218,7 +1218,7 @@ func TestCacheReadRecords_PopulatesWarmupStatsOnMarkerHit(t *testing.T) {
 		return nil, types.NewAerospikeError(types.KEY_NOT_FOUND_ERROR)
 	}
 
-	_, _, err = aCache.readRecords("SELECT * FROM lazy WHERE id = ?", []interface{}{1}, matcher, stats)
+	_, _, err = aCache.readRecords("SELECT * FROM lazy WHERE id = ?", []interface{}{1}, matcher, stats, false)
 	if err != nil {
 		t.Fatalf("readRecords() error = %v", err)
 	}

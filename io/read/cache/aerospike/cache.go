@@ -547,7 +547,8 @@ func (a *Cache) readEntry(ctx context.Context, SQL string, args []interface{}, r
 }
 
 func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columnsInMatcher *cache.ParmetrizedQuery, cacheStats *cache.Stats, refresh, readOnly bool) (*cache.Entry, error) {
-	lazyMatch, warmupMatch, err := a.readRecords(SQL, args, columnsInMatcher, cacheStats)
+	publicationOnly := readOnly && columnsInMatcher.PublicationOnly()
+	lazyMatch, warmupMatch, err := a.readRecords(SQL, args, columnsInMatcher, cacheStats, publicationOnly)
 	// Existing exact entries can represent zero binds as either null (lazy)
 	// or [] (prewarmed). Try the alternate key only after an exact lookup miss.
 	if readOnly && err == nil && ctx.Err() == nil && columnsInMatcher == nil && len(args) == 0 && !lazyMatch.hasKey {
@@ -556,7 +557,7 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 		} else {
 			args = nil
 		}
-		lazyMatch, _, err = a.readRecords(SQL, args, nil, cacheStats)
+		lazyMatch, _, err = a.readRecords(SQL, args, nil, cacheStats, false)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
@@ -583,13 +584,8 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 		}
 	}
 	var observed *cache.IndexCoverage
-	if readOnly && columnsInMatcher != nil && columnsInMatcher.Coverage != nil &&
-		columnsInMatcher.By != "" && len(columnsInMatcher.ByColumns) == 0 && len(columnsInMatcher.In) > 0 &&
-		columnsInMatcher.Offset == 0 && columnsInMatcher.Limit == 0 {
+	if publicationOnly {
 		observed = &cache.IndexCoverage{}
-		// This caller needs publication evidence. An exact lazy result cannot
-		// establish which independent keys belong to the published population.
-		lazyMatch = nil
 	}
 	a.updateCacheStats(lazyMatch, warmupMatch, cacheStats)
 	backendErr := err
@@ -810,7 +806,7 @@ func (a *Cache) findActualError(err error) (string, types.ResultCode, error) {
 	return "", types.OK, nil
 }
 
-func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.ParmetrizedQuery, stats *cache.Stats) (lazyMatch *RecordMatched, warmupMatch *RecordMatched, err error) {
+func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.ParmetrizedQuery, stats *cache.Stats, publicationOnly bool) (lazyMatch *RecordMatched, warmupMatch *RecordMatched, err error) {
 	if query == nil {
 		match, err := a.readRecord(SQL, args, nil)
 		if a.isKeyNotFoundErr(err) {
@@ -821,40 +817,14 @@ func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.Parmetr
 	var errors = make([]error, 2)
 	wg := sync.WaitGroup{}
 
-	wg.Add(2)
-	go func(SQL string, args []interface{}, wg *sync.WaitGroup) {
-		defer wg.Done()
-		lazyMatch, errors[0] = a.readRecord(SQL, args, nil)
-	}(SQL, args, &wg)
-
-	go func(query *cache.ParmetrizedQuery) {
-		defer wg.Done()
-		identitySQL, identityArgs, identityArgsMarshal, meta, e := query.WarmupIdentityResolved()
-		if e != nil {
-			errors[1] = e
-			return
-		}
-		canonicalization := "exact_query"
-		if query.By != "" {
-			identitySQL, identityArgsMarshal, canonicalization = canonicalWarmupIdentity(identitySQL, identityArgsMarshal)
-		}
-		if query.By == "" {
-			warmupMatch, errors[1] = a.readRecord(identitySQL, identityArgs, identityArgsMarshal)
-		} else {
-			warmupMatch, errors[1] = a.readRecord(identitySQL, identityArgs, identityArgsMarshal, func(aKey string) (string, error) {
-				return a.columnURL(aKey, query.By), nil
-			})
-		}
-		if warmupMatch != nil {
-			if stats != nil {
-				stats.WarmupKey = warmupMatch.baseURL
-				if query.By != "" {
-					stats.MarkerKey = warmupMatch.keyValue
-				}
-			}
-			a.logWarmupIdentityResolved("read_lookup", query.By, warmupMatch.baseURL, identitySQL, identityArgsMarshal, canonicalization, meta)
-		}
-	}(query)
+	if !publicationOnly {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lazyMatch, errors[0] = a.readRecord(SQL, args, nil)
+		}()
+	}
+	warmupMatch, errors[1] = a.readWarmupRecord(query, stats)
 	wg.Wait()
 	for i := range errors {
 		if errors[i] == nil || a.isKeyNotFoundErr(errors[i]) {
@@ -864,6 +834,35 @@ func (a *Cache) readRecords(SQL string, args []interface{}, query *cache.Parmetr
 		break
 	}
 	return lazyMatch, warmupMatch, err
+}
+
+func (a *Cache) readWarmupRecord(query *cache.ParmetrizedQuery, stats *cache.Stats) (*RecordMatched, error) {
+	identitySQL, identityArgs, identityArgsMarshal, meta, err := query.WarmupIdentityResolved()
+	if err != nil {
+		return nil, err
+	}
+	var warmupMatch *RecordMatched
+	canonicalization := "exact_query"
+	if query.By != "" {
+		identitySQL, identityArgsMarshal, canonicalization = canonicalWarmupIdentity(identitySQL, identityArgsMarshal)
+	}
+	if query.By == "" {
+		warmupMatch, err = a.readRecord(identitySQL, identityArgs, identityArgsMarshal)
+	} else {
+		warmupMatch, err = a.readRecord(identitySQL, identityArgs, identityArgsMarshal, func(aKey string) (string, error) {
+			return a.columnURL(aKey, query.By), nil
+		})
+	}
+	if warmupMatch != nil {
+		if stats != nil {
+			stats.WarmupKey = warmupMatch.baseURL
+			if query.By != "" {
+				stats.MarkerKey = warmupMatch.keyValue
+			}
+		}
+		a.logWarmupIdentityResolved("read_lookup", query.By, warmupMatch.baseURL, identitySQL, identityArgsMarshal, canonicalization, meta)
+	}
+	return warmupMatch, err
 }
 
 func (a *Cache) readRecord(SQL string, args []interface{}, argsMarshal []byte, keyModifiers ...func(aKey string) (string, error)) (*RecordMatched, error) {
