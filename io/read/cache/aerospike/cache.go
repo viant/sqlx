@@ -82,6 +82,10 @@ func (a *Cache) IndexByWithResult(ctx context.Context, db *sql.DB, column, SQL s
 		args = []interface{}{}
 	}
 
+	population, err := newIndexPopulation(column, options)
+	if err != nil {
+		return nil, err
+	}
 	querySQL, isOrdered := tryOrderedSQL(SQL, column)
 	rows, err := db.QueryContext(ctx, querySQL, args...)
 	if err != nil {
@@ -148,7 +152,9 @@ func (a *Cache) IndexByWithResult(ctx context.Context, db *sql.DB, column, SQL s
 	if column != "" {
 		generation := uuid.NewString()
 		groupURL += "#" + generation
-		if complete {
+		if population != nil {
+			metaBin[completeBin] = populationPrefix + generation
+		} else if complete {
 			// Older readers treat this marker as a miss. They must not read
 			// legacy group addresses after a new snapshot has been published.
 			metaBin[completeBin] = generation
@@ -157,7 +163,7 @@ func (a *Cache) IndexByWithResult(ctx context.Context, db *sql.DB, column, SQL s
 		metaBin[completeBin] = 1
 	}
 
-	inserted, err := a.fetchAndIndexValues(ctx, fields, column, rows, isOrdered, groupURL, metaBin)
+	inserted, err := a.fetchAndIndexValues(ctx, fields, column, rows, isOrdered, groupURL, metaBin, population)
 	result.GroupsWritten = inserted
 	if err != nil {
 		return result, err
@@ -1367,7 +1373,13 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 		return err
 	}
 	marker := match.record.Bins[completeBin]
-	if (matcher.By != "" || scalarComposite) && !isCompleteWarmup(marker) {
+	populationGeneration := ""
+	if generation, ok := marker.(string); ok && matcher.By != "" {
+		if token, found := strings.CutPrefix(generation, populationPrefix); found && isCompleteWarmup(token) {
+			populationGeneration = token
+		}
+	}
+	if (matcher.By != "" || scalarComposite) && !isCompleteWarmup(marker) && populationGeneration == "" {
 		// An incomplete dataset proves neither empty missing groups nor complete
 		// populated groups. Legacy markers must be rewarmed before indexed reuse.
 		a.logWarmupFailure(matcher.By, warmupURL, markerKey, "marker_incomplete")
@@ -1389,7 +1401,9 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 	}
 
 	groupURL := warmupURL
-	if generation, ok := marker.(string); ok {
+	if populationGeneration != "" {
+		groupURL += "#" + populationGeneration
+	} else if generation, ok := marker.(string); ok {
 		groupURL += "#" + generation
 	}
 
@@ -1430,7 +1444,7 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 			childRowMiss = true
 		}
 	}
-	if childRowMiss && scalarComposite {
+	if childRowMiss && (scalarComposite || populationGeneration != "") {
 		_ = multiReader.Close()
 		return nil
 	}
@@ -1604,7 +1618,7 @@ func (a *Cache) updateMetaFields(entry *cache.Entry, match *RecordMatched, colum
 	return nil
 }
 
-func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, column string, rows *sql.Rows, ordered bool, url string, metaBin as.BinMap) (int, error) {
+func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, column string, rows *sql.Rows, ordered bool, url string, metaBin as.BinMap, population indexedPopulation) (int, error) {
 	const (
 		indexProgressInterval = 30 * time.Second
 		indexProgressRowStep  = 500000
@@ -1641,6 +1655,11 @@ func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, 
 			return indexSource.Count(), err
 		}
 
+		if population != nil && indexed.chunkIndex == 0 && indexed.buffer.Len() == 0 {
+			if err := population.seen(columnValue); err != nil {
+				return indexSource.Count(), err
+			}
+		}
 		if _, err = indexed.appendRow(placeholders.Values()); err != nil {
 			return indexSource.Count(), err
 		}
@@ -1663,13 +1682,24 @@ func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, 
 	if err = indexSource.Close(); err != nil {
 		return indexSource.Count(), err
 	}
+	count := indexSource.Count()
+	if err := rows.Err(); err != nil {
+		return count, err
+	}
+	if population != nil {
+		empty, err := population.writeEmpty(ctx, a, column, url)
+		count += empty
+		if err != nil {
+			return count, err
+		}
+	}
 	cache.EmitIndexProgress(ctx, &cache.IndexProgressEvent{
 		Column:  column,
 		Rows:    processed,
 		Elapsed: time.Since(started),
 		Done:    true,
 	})
-	return indexSource.Count(), rows.Err()
+	return count, nil
 }
 
 func (a *Cache) handleResponseFailure(code types.ResultCode) {

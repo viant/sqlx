@@ -132,7 +132,7 @@ func TestScalarWarmupCompositeReplay(t *testing.T) {
 				require.NoError(t, err)
 				fields, err := cache.ColumnsToFields(io.TypesToColumns(columns))
 				require.NoError(t, err)
-				_, err = native.fetchAndIndexValues(context.Background(), fields, "campaign_id", rows, false, result.WarmupKey, nil)
+				_, err = native.fetchAndIndexValues(context.Background(), fields, "campaign_id", rows, false, result.WarmupKey, nil, nil)
 				rows.Close()
 				require.NoError(t, err)
 			}

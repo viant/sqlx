@@ -12,6 +12,11 @@ import (
 // IndexBy warms the exact SQL-and-arguments cache entry using the same native
 // writer as lazy reads. A column creates native group entries for matcher reads.
 func (c *Cache) IndexBy(ctx context.Context, db *sql.DB, column, SQL string, args []interface{}, options ...interface{}) (int, error) {
+	for _, option := range options {
+		if _, bounded := option.(*cache.IndexPopulation); bounded {
+			return 0, fmt.Errorf("AFS indexed population coverage: %w", cache.ErrLookupUnsupported)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

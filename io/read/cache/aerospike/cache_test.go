@@ -615,7 +615,7 @@ func TestFetchAndIndexValues_StopsWhenContextCanceled(t *testing.T) {
 		},
 	}
 
-	count, err := aCache.fetchAndIndexValues(ctx, fields, "order_id", rows, true, "warmup", as.BinMap{})
+	count, err := aCache.fetchAndIndexValues(ctx, fields, "order_id", rows, true, "warmup", as.BinMap{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("fetchAndIndexValues() error = %v, want %v", err, context.Canceled)
 	}

@@ -20,6 +20,14 @@ const (
 	ErrorTypeCurrentlyNotAvailable = "aerospike currently not available"
 )
 
+// IndexPopulation declares the exact scalar groups for which an Aerospike fill
+// computes complete results. Supply it only to IndexBy. An empty slice covers
+// no groups. A selected group with no rows is published as a known empty result.
+// A lookup containing any other group misses and can use ordinary SQL fallback.
+type IndexPopulation struct {
+	Values []any
+}
+
 type (
 	Type       string
 	ErrorType  string
