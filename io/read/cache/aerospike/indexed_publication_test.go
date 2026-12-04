@@ -121,3 +121,74 @@ func TestIndexedReplayAcrossChunks(t *testing.T) {
 	}, 1))
 	require.Equal(t, []string{"a", "b", "c"}, suffixes)
 }
+
+func TestPartialLookupPinsCoverageAndRowsToOneGeneration(t *testing.T) {
+	ctx := t.Context()
+	db := sqlite.New(t, "CREATE TABLE facts(campaign_id INTEGER, amount INTEGER)", "INSERT INTO facts VALUES(1,10)")
+	native, _ := indexedFixtureCache()
+	const identity = "SELECT campaign_id,amount FROM facts"
+	publish := func(keys ...any) error {
+		_, err := native.IndexByPopulation(ctx, db.DB, "campaign_id", identity, nil, keys)
+		return err
+	}
+	require.NoError(t, publish(1, 2))
+	db.Exec(t, "DELETE FROM facts")
+	db.Exec(t, "INSERT INTO facts VALUES(3,30)")
+	coverage := &cache.IndexCoverage{}
+	lookup := func(ctx context.Context) ([]coverageRow, error) {
+		const query = identity + " WHERE campaign_id IN (?,?,?)"
+		matcher := &cache.ParmetrizedQuery{By: "campaign_id", In: []any{1, 2, 3}, SQL: query, IdentitySQL: identity, Coverage: coverage}
+		reader, err := read.New(ctx, db.DB, query, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheOnly(true))
+		if err != nil {
+			return nil, err
+		}
+		var rows []coverageRow
+		err = reader.QueryAll(ctx, func(v any) error { rows = append(rows, *v.(*coverageRow)); return nil }, 1, 2, 3)
+		return rows, err
+	}
+	get := native.getRecordFn
+	var once sync.Once
+	var publishErr error
+	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
+		if strings.HasPrefix(key.Value().String(), "campaign_id#\"") {
+			once.Do(func() { publishErr = publish(2, 3) })
+		}
+		return get(key, bins...)
+	}
+	rows, err := lookup(ctx)
+	require.NoError(t, err)
+	require.NoError(t, publishErr)
+	require.Equal(t, []coverageRow{{1, 10}}, rows)
+	require.Equal(t, []any{1, 2}, coverage.Values)
+	old := coverage.Generation
+	native.getRecordFn = get
+	db.Exec(t, "DROP TABLE facts")
+	rows, err = lookup(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []coverageRow{{3, 30}}, rows)
+	require.Equal(t, []any{2, 3}, coverage.Values)
+	require.NotEqual(t, old, coverage.Generation)
+	sentinel := errors.New("fixture group read failed")
+	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
+		if strings.HasPrefix(key.Value().String(), "campaign_id#\"") {
+			return nil, sentinel
+		}
+		return get(key, bins...)
+	}
+	rows, err = lookup(ctx)
+	require.ErrorIs(t, err, sentinel)
+	require.Empty(t, rows)
+	require.Empty(t, coverage.Generation)
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
+		if strings.HasPrefix(key.Value().String(), "campaign_id#\"") {
+			cancel()
+		}
+		return get(key, bins...)
+	}
+	rows, err = lookup(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, rows)
+	require.Empty(t, coverage.Generation)
+}

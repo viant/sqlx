@@ -50,13 +50,11 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 		_, err := native.IndexBy(ctx, db.DB, "campaign_id", data, nil, &cache.ParmetrizedQuery{IdentitySQL: identity}, &cache.IndexPopulation{Values: population})
 		return err
 	}
+	var coverage *cache.IndexCoverage
 	lookup := func(cacheOnly bool, ids ...any) ([]coverageRow, error) {
 		t.Helper()
-		sql := identity + " WHERE campaign_id=?"
-		if len(ids) == 2 {
-			sql = identity + " WHERE campaign_id IN (?,?)"
-		}
-		matcher := &cache.ParmetrizedQuery{SQL: sql, IdentitySQL: identity, By: "campaign_id", In: ids}
+		sql := identity + " WHERE campaign_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
+		matcher := &cache.ParmetrizedQuery{SQL: sql, IdentitySQL: identity, By: "campaign_id", In: ids, Coverage: coverage}
 		reader, err := read.New(ctx, db.DB, sql, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheOnly(cacheOnly))
 		require.NoError(t, err)
 		var result []coverageRow
@@ -80,6 +78,47 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 	rows, err = lookup(false, 7, 9)
 	require.NoError(t, err)
 	require.Equal(t, []coverageRow{{7, 99}, {9, 52}}, rows)
+	// Opt-in reads describe each authorized group against the same publication.
+	coverage = &cache.IndexCoverage{}
+	rows, err = lookup(true, 9, 8, 7, 7)
+	require.NoError(t, err)
+	require.Equal(t, []coverageRow{{7, 41}}, rows)
+	require.Equal(t, "campaign_id", coverage.Column)
+	require.NotEmpty(t, coverage.Generation)
+	require.Equal(t, []any{8, 7}, coverage.Values, "8 is covered with zero rows; 9 is unpublished")
+	previousGeneration := coverage.Generation
+	rows, err = lookup(true, 9)
+	require.ErrorIs(t, err, cache.ErrMiss)
+	require.Empty(t, rows)
+	require.Empty(t, coverage.Generation)
+	rows, err = lookup(true, 8, 9)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.Equal(t, []any{8}, coverage.Values)
+	require.Equal(t, previousGeneration, coverage.Generation)
+	// Read-through remains a whole SQL result even with a destination configured.
+	rows, err = lookup(false, 9, 7, 8)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []coverageRow{{7, 99}, {9, 52}}, rows)
+	require.Empty(t, coverage.Generation)
+	// The exact SQL response created by the preceding read-through is not publication evidence.
+	rows, err = lookup(true, 9, 7, 8)
+	require.NoError(t, err)
+	require.Equal(t, []coverageRow{{7, 41}}, rows)
+	require.Equal(t, []any{7, 8}, coverage.Values)
+	for _, matcher := range []*cache.ParmetrizedQuery{
+		{By: "campaign_id", In: []any{7, 9}, Limit: 1},
+		{By: "campaign_id", In: []any{7, 9}, RequestedFields: []cache.ProjectionField{{Name: "unknown_column"}}},
+		{By: "campaign_id"},
+	} {
+		matcher.SQL = identity + " WHERE campaign_id IN (?,?) /* probe */"
+		matcher.IdentitySQL = identity
+		matcher.Coverage = coverage
+		entry, err := native.Lookup(ctx, matcher.SQL, []any{7, 9}, matcher)
+		require.NoError(t, err)
+		require.Nil(t, entry)
+		require.Empty(t, coverage.Generation)
+	}
 	// Min/max-only prequeries can publish complete returned groups without enumerating every ID.
 	_, err = native.IndexByPopulation(ctx, db.DB, "campaign_id", identity+" WHERE campaign_id=7", nil, nil, &cache.ParmetrizedQuery{IdentitySQL: identity})
 	require.NoError(t, err)
@@ -89,6 +128,12 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 	rows, err = lookup(true, 8)
 	require.ErrorIs(t, err, cache.ErrMiss)
 	require.Empty(t, rows)
+	rows, err = lookup(true, 7, 8)
+	require.NoError(t, err)
+	require.Equal(t, []coverageRow{{7, 99}}, rows)
+	require.NotEqual(t, previousGeneration, coverage.Generation)
+	require.Equal(t, []any{7}, coverage.Values)
+	coverage = nil
 	// A failed replacement cannot activate a partly written set of keys.
 	require.Error(t, warm(identity, []any{7}))
 	rows, err = lookup(true, 7)

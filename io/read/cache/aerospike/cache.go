@@ -501,9 +501,6 @@ func (a *Cache) Lookup(ctx context.Context, SQL string, args []interface{}, opti
 }
 
 func (a *Cache) readEntry(ctx context.Context, SQL string, args []interface{}, readOnly bool, options ...interface{}) (*cache.Entry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	var query *cache.ParmetrizedQuery
 	var cacheStats *cache.Stats
 	var refresh bool
@@ -515,10 +512,18 @@ func (a *Cache) readEntry(ctx context.Context, SQL string, args []interface{}, r
 			cacheStats = actual
 		case cache.Refresh:
 			refresh = bool(actual)
-			if readOnly && refresh {
-				return nil, fmt.Errorf("read-only cache lookup cannot refresh")
-			}
 		}
+	}
+
+	if query != nil && query.Coverage != nil {
+		*query.Coverage = cache.IndexCoverage{}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if readOnly && refresh {
+		return nil, fmt.Errorf("read-only cache lookup cannot refresh")
 	}
 
 	if cacheStats == nil {
@@ -577,6 +582,15 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 			match.record = nil
 		}
 	}
+	var observed *cache.IndexCoverage
+	if readOnly && columnsInMatcher != nil && columnsInMatcher.Coverage != nil &&
+		columnsInMatcher.By != "" && len(columnsInMatcher.ByColumns) == 0 && len(columnsInMatcher.In) > 0 &&
+		columnsInMatcher.Offset == 0 && columnsInMatcher.Limit == 0 {
+		observed = &cache.IndexCoverage{}
+		// This caller needs publication evidence. An exact lazy result cannot
+		// establish which independent keys belong to the published population.
+		lazyMatch = nil
+	}
 	a.updateCacheStats(lazyMatch, warmupMatch, cacheStats)
 	backendErr := err
 	cacheStats.ErrorType, cacheStats.ErrorCode, err = a.findActualError(backendErr)
@@ -613,7 +627,7 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 		return nil, err
 	}
 
-	if err = a.updateColumnsInMatchEntry(anEntry, warmupMatch, columnsInMatcher, cacheStats); err != nil {
+	if err = a.updateColumnsInMatchEntry(anEntry, warmupMatch, columnsInMatcher, cacheStats, observed); err != nil {
 		return nil, err
 	}
 
@@ -654,6 +668,9 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 		}
 		if !anEntry.Has() {
 			return nil, nil
+		}
+		if observed != nil && cacheStats.Type == cache.TypeReadMulti {
+			*columnsInMatcher.Coverage = *observed
 		}
 		return anEntry, nil
 	}
@@ -1353,7 +1370,7 @@ func (a *Cache) updateLazyMatchEntry(ctx context.Context, anEntry *cache.Entry, 
 	return nil
 }
 
-func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatched, matcher *cache.ParmetrizedQuery, stats *cache.Stats) error {
+func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatched, matcher *cache.ParmetrizedQuery, stats *cache.Stats, coverage *cache.IndexCoverage) error {
 	if matcher == nil || entry.ReadCloser != nil {
 		return nil
 	}
@@ -1438,17 +1455,26 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 	pending.Wait()
 	counter := len(readers)
 	childRowMiss := false
-	for _, reader := range readers {
+	allowPartial := coverage != nil && populationGeneration != "" && !scalarComposite
+	if allowPartial {
+		coverage.Column = lookup.By
+		coverage.Generation = populationGeneration
+		coverage.Values = make([]any, 0, len(values))
+	}
+	for i, reader := range readers {
 		if reader.err != nil {
 			return reader.err
 		}
 		if reader.reader != nil {
 			multiReader.AddReader(reader.reader)
+			if allowPartial {
+				coverage.Values = append(coverage.Values, values[i])
+			}
 		} else {
 			childRowMiss = true
 		}
 	}
-	if childRowMiss && (scalarComposite || populationGeneration != "") {
+	if childRowMiss && (scalarComposite || populationGeneration != "") && (!allowPartial || len(coverage.Values) == 0) {
 		_ = multiReader.Close()
 		return nil
 	}

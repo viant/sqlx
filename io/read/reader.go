@@ -407,7 +407,16 @@ func (r *Reader) cacheEntry(ctx context.Context, sql string, args []interface{})
 		return lookup.Lookup(ctx, sql, args, r.inMatcher, r.cacheStats, r.cacheRefresh)
 	}
 	if r.cache != nil {
-		entry, err := r.cache.Get(ctx, sql, args, r.inMatcher, r.cacheStats, r.cacheRefresh)
+		matcher := r.inMatcher
+		if matcher != nil && matcher.Coverage != nil {
+			// Some read-through caches probe a read-only backend internally.
+			// The SQL caller still needs its whole query on a partial miss.
+			*matcher.Coverage = cache.IndexCoverage{}
+			copy := *matcher
+			copy.Coverage = nil
+			matcher = &copy
+		}
+		entry, err := r.cache.Get(ctx, sql, args, matcher, r.cacheStats, r.cacheRefresh)
 		return entry, err
 	}
 

@@ -31,6 +31,15 @@ type IndexPopulation struct {
 	Values             []any
 }
 
+// IndexCoverage reports the distinct requested scalar keys covered by one selected
+// population generation. Values includes published empty groups. Each caller
+// owns its destination for one read and consumes it only after a successful read.
+type IndexCoverage struct {
+	Column     string
+	Generation string
+	Values     []any
+}
+
 type (
 	Type       string
 	ErrorType  string
@@ -45,6 +54,9 @@ type (
 	Refresh bool
 	//ParmetrizedQuery abstraction to represent data optimisation with caching and custom pagination
 	ParmetrizedQuery struct {
+		// Coverage opts a read-only lookup into independent per-key results for a
+		// scalar population index. Uncovered keys may be omitted from this read.
+		Coverage     *IndexCoverage `json:"-"`
 		By           string
 		ByColumns    []string
 		InTuples     [][]interface{}
