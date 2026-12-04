@@ -25,7 +25,10 @@ const (
 // no groups. A selected group with no rows is published as a known empty result.
 // A lookup containing any other group misses and can use ordinary SQL fallback.
 type IndexPopulation struct {
-	Values []any
+	// ReturnedGroupsOnly publishes observed complete groups. Unobserved keys miss.
+	// Use Values instead when the prequery can also identify covered empty groups.
+	ReturnedGroupsOnly bool
+	Values             []any
 }
 
 type (

@@ -1379,6 +1379,10 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 			populationGeneration = token
 		}
 	}
+	if populationGeneration != "" && len(lookup.In) == 0 {
+		// No selected keys can prove coverage for an unbounded read.
+		return nil
+	}
 	if (matcher.By != "" || scalarComposite) && !isCompleteWarmup(marker) && populationGeneration == "" {
 		// An incomplete dataset proves neither empty missing groups nor complete
 		// populated groups. Legacy markers must be rewarmed before indexed reuse.
@@ -1618,7 +1622,7 @@ func (a *Cache) updateMetaFields(entry *cache.Entry, match *RecordMatched, colum
 	return nil
 }
 
-func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, column string, rows *sql.Rows, ordered bool, url string, metaBin as.BinMap, population indexedPopulation) (int, error) {
+func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, column string, rows *sql.Rows, ordered bool, url string, metaBin as.BinMap, population *indexedPopulation) (int, error) {
 	const (
 		indexProgressInterval = 30 * time.Second
 		indexProgressRowStep  = 500000
@@ -1655,7 +1659,7 @@ func (a *Cache) fetchAndIndexValues(ctx context.Context, fields []*cache.Field, 
 			return indexSource.Count(), err
 		}
 
-		if population != nil && indexed.chunkIndex == 0 && indexed.buffer.Len() == 0 {
+		if population != nil && population.keys != nil && indexed.chunkIndex == 0 && indexed.buffer.Len() == 0 {
 			if err := population.seen(columnValue); err != nil {
 				return indexSource.Count(), err
 			}

@@ -80,11 +80,20 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 	rows, err = lookup(false, 7, 9)
 	require.NoError(t, err)
 	require.Equal(t, []coverageRow{{7, 99}, {9, 52}}, rows)
+	// Min/max-only prequeries can publish complete returned groups without enumerating every ID.
+	_, err = native.IndexByPopulation(ctx, db.DB, "campaign_id", identity+" WHERE campaign_id=7", nil, nil, &cache.ParmetrizedQuery{IdentitySQL: identity})
+	require.NoError(t, err)
+	rows, err = lookup(true, 7)
+	require.NoError(t, err)
+	require.Equal(t, []coverageRow{{7, 99}}, rows)
+	rows, err = lookup(true, 8)
+	require.ErrorIs(t, err, cache.ErrMiss)
+	require.Empty(t, rows)
 	// A failed replacement cannot activate a partly written set of keys.
 	require.Error(t, warm(identity, []any{7}))
 	rows, err = lookup(true, 7)
 	require.NoError(t, err)
-	require.Equal(t, []coverageRow{{7, 41}}, rows)
+	require.Equal(t, []coverageRow{{7, 99}}, rows)
 	// A new complete empty publication covers only its explicitly selected keys.
 	require.NoError(t, warm(identity+" WHERE 1=0", []any{11}))
 	rows, err = lookup(true, 11)
