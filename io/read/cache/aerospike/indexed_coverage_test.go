@@ -23,6 +23,7 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 		name                string
 		partial             bool
 		missingCompleteness bool
+		absentGroup         bool
 		ids                 []interface{}
 		want                []coverageRow
 	}{
@@ -30,9 +31,9 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 		{name: "incomplete populated group falls back", partial: true, ids: []interface{}{1}, want: []coverageRow{{1, 10}, {1, 11}}},
 		{name: "incomplete mixed groups fall back", partial: true, ids: []interface{}{1, 2}, want: []coverageRow{{1, 10}, {1, 11}, {2, 20}}},
 		{name: "unknown completeness falls back", missingCompleteness: true, ids: []interface{}{2}, want: []coverageRow{{2, 20}}},
-		{name: "complete absent index is empty hit", ids: []interface{}{3}, want: []coverageRow{}},
+		{name: "complete absent index falls back", absentGroup: true, ids: []interface{}{3}, want: []coverageRow{}},
 		{name: "complete populated group replays", ids: []interface{}{1}, want: []coverageRow{{1, 10}, {1, 11}}},
-		{name: "complete mixed present and absent groups replay", ids: []interface{}{1, 3}, want: []coverageRow{{1, 10}, {1, 11}}},
+		{name: "complete mixed present and absent groups fall back", absentGroup: true, ids: []interface{}{1, 3}, want: []coverageRow{{1, 10}, {1, 11}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var sourceReads atomic.Int64
@@ -63,14 +64,14 @@ func TestIndexedWarmupCoverage(t *testing.T) {
 			if test.missingCompleteness {
 				delete(records[markerKey.String()], completeBin)
 			}
-			fallback := test.partial || test.missingCompleteness
+			fallback := test.partial || test.missingCompleteness || test.absentGroup
 			if !fallback {
 				// A false miss must fail, even for an expected empty result.
 				_, err = db.Exec("DROP TABLE facts")
 				require.NoError(t, err)
 			}
 			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(test.ids)), ",")
-			executionSQL := fmt.Sprintf("SELECT campaign_id,amount FROM facts WHERE campaign_id IN (%s) AND source_read()=1 ORDER BY campaign_id,amount", placeholders)
+			executionSQL := fmt.Sprintf("SELECT campaign_id,amount FROM facts WHERE source_read()=1 AND campaign_id IN (%s) ORDER BY campaign_id,amount", placeholders)
 			matcher := &cache.ParmetrizedQuery{SQL: executionSQL, Args: test.ids, IdentitySQL: identitySQL, By: "campaign_id", In: test.ids}
 			stats := &cache.Stats{}
 			reader, err := read.New(context.Background(), db, executionSQL, func() interface{} { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheStats(stats))

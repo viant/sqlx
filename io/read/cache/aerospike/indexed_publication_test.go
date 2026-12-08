@@ -24,24 +24,29 @@ func TestIndexedSnapshotReplacement(t *testing.T) {
 		_, err := native.IndexByWithResult(ctx, db.DB, "campaign_id", identity, nil)
 		return err
 	}
-	replay := func() []coverageRow {
+	replay := func(hit bool, ids ...any) []coverageRow {
 		t.Helper()
-		query := identity + " WHERE campaign_id IN (?,?)"
-		matcher := &cache.ParmetrizedQuery{SQL: query, IdentitySQL: identity, By: "campaign_id", In: []any{1, 2}}
+		query := identity + " WHERE campaign_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
+		matcher := &cache.ParmetrizedQuery{SQL: query, IdentitySQL: identity, By: "campaign_id", In: ids}
 		stats := &cache.Stats{}
-		reader, err := read.New(ctx, db.DB, query, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheStats(stats))
+		reader, err := read.New(ctx, db.DB, query, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheStats(stats), read.WithCacheOnly(true))
 		require.NoError(t, err)
 		var result []coverageRow
-		require.NoError(t, reader.QueryAll(ctx, func(v any) error {
+		err = reader.QueryAll(ctx, func(v any) error {
 			result = append(result, *v.(*coverageRow))
 			return nil
-		}, 1, 2))
-		require.True(t, stats.FoundWarmup)
+		}, ids...)
+		if hit {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, cache.ErrMiss)
+		}
+		require.Equal(t, hit, stats.FoundWarmup)
 		return result
 	}
 	require.NoError(t, publish())
 	before := []coverageRow{{1, 10}, {2, 20}}
-	require.Equal(t, before, replay())
+	require.Equal(t, before, replay(true, 1, 2))
 	db.Exec(t, "UPDATE facts SET amount=11 WHERE campaign_id=1", "DELETE FROM facts WHERE campaign_id=2")
 
 	write := native.putFn
@@ -53,7 +58,7 @@ func TestIndexedSnapshotReplacement(t *testing.T) {
 		return write(key, bins)
 	}
 	require.ErrorIs(t, publish(), refused)
-	require.Equal(t, before, replay(), "a failed publication must leave the old groups intact")
+	require.Equal(t, before, replay(true, 1, 2), "a failed publication must leave the old groups intact")
 	native.putFn = write
 
 	// Commit the replacement after a read has acquired the old marker, just
@@ -67,14 +72,15 @@ func TestIndexedSnapshotReplacement(t *testing.T) {
 		}
 		return get(key, bins...)
 	}
-	require.Equal(t, before, replay(), "an in-flight read must use one publication")
+	require.Equal(t, before, replay(true, 1, 2), "an in-flight read must use one publication")
 	require.NoError(t, publishErr)
 	native.getRecordFn = get
-	require.Equal(t, []coverageRow{{1, 11}}, replay(), "the removed group must disappear")
+	require.Equal(t, []coverageRow{{1, 11}}, replay(true, 1))
+	require.Empty(t, replay(false, 1, 2), "the removed group must not be served from an older generation")
 	db.Exec(t, "DELETE FROM facts")
 	require.NoError(t, publish())
 	db.Exec(t, "DROP TABLE facts")
-	require.Empty(t, replay(), "an empty replacement must retire every group")
+	require.Empty(t, replay(false, 1, 2), "an empty replacement must retire every group")
 }
 
 func TestIndexedGenerationIdentity(t *testing.T) {

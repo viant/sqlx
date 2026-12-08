@@ -35,7 +35,7 @@ func TestCacheOnlyIndexedRead(t *testing.T) {
 		miss           bool
 	}{
 		{"published rows", identity, 7, []coverageRow{{7, 41}}, false},
-		{"empty published group", identity, 42, nil, false},
+		{"absent group", identity, 42, nil, true},
 		{"unpublished result", identity + " WHERE amount > 0", 7, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,6 +57,59 @@ func TestCacheOnlyIndexedRead(t *testing.T) {
 		})
 	}
 	require.Len(t, records, 2, "one group and its marker")
+}
+
+func TestIndexedReadAfterGroupEviction(t *testing.T) {
+	ctx := t.Context()
+	db := sqlite.New(t, "CREATE TABLE facts(campaign_id INTEGER, amount INTEGER)", "INSERT INTO facts VALUES(101,10),(109,24)")
+	native, records := indexedFixtureCache()
+	const identity = "SELECT campaign_id,amount FROM facts"
+	publication, err := native.IndexByWithResult(ctx, db.DB, "campaign_id", identity, nil)
+	require.NoError(t, err)
+	marker, err := native.key(publication.MarkerKey)
+	require.NoError(t, err)
+	generation := records[marker.String()][completeBin].(string)
+	groupKey := func(id string) *as.Key {
+		t.Helper()
+		key, err := native.key(native.columnValueURL("campaign_id", []byte(id), publication.WarmupKey+"#"+generation))
+		require.NoError(t, err)
+		require.Contains(t, records, key.String())
+		return key
+	}
+	kept, evicted := groupKey("101"), groupKey("109")
+	delete(records, evicted.String())
+	db.Exec(t, "UPDATE facts SET amount=11 WHERE campaign_id=101")
+
+	lookup := func(cacheOnly bool, wantErr error) []coverageRow {
+		t.Helper()
+		const query = identity + " WHERE campaign_id IN (?,?) ORDER BY campaign_id"
+		matcher := &cache.ParmetrizedQuery{SQL: query, IdentitySQL: identity, By: "campaign_id", In: []any{109, 101}}
+		stats := &cache.Stats{}
+		reader, err := read.New(ctx, db.DB, query, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheOnly(cacheOnly), read.WithCacheStats(stats))
+		require.NoError(t, err)
+		var rows []coverageRow
+		err = reader.QueryAll(ctx, func(v any) error { rows = append(rows, *v.(*coverageRow)); return nil }, matcher.In...)
+		require.ErrorIs(t, err, wantErr)
+		require.False(t, stats.FoundWarmup)
+		require.False(t, stats.FoundLazy)
+		return rows
+	}
+	require.Empty(t, lookup(true, cache.ErrMiss))
+
+	// A missing first group must not mask a backend error for the next group.
+	get := native.getRecordFn
+	timeout := types.NewAerospikeError(types.TIMEOUT)
+	native.getRecordFn = func(key *as.Key, bins ...string) (*as.Record, error) {
+		if key.String() == kept.String() {
+			return nil, timeout
+		}
+		return get(key, bins...)
+	}
+	require.Empty(t, lookup(true, timeout))
+	native.getRecordFn = get
+
+	// The changed amount proves fallback fetched even the group still in cache.
+	require.Equal(t, []coverageRow{{101, 11}, {109, 24}}, lookup(false, nil))
 }
 
 func TestCacheOnlyExactRead(t *testing.T) {

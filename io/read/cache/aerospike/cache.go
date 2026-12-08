@@ -624,6 +624,7 @@ func (a *Cache) get(ctx context.Context, SQL string, args []interface{}, columns
 	}
 
 	if err = a.updateColumnsInMatchEntry(anEntry, warmupMatch, columnsInMatcher, cacheStats, observed); err != nil {
+		cacheStats.FoundWarmup = false
 		return nil, err
 	}
 
@@ -1452,8 +1453,7 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 		}(i, value)
 	}
 	pending.Wait()
-	counter := len(readers)
-	childRowMiss := false
+	found := 0
 	allowPartial := coverage != nil && populationGeneration != "" && !scalarComposite
 	if allowPartial {
 		coverage.Column = lookup.By
@@ -1465,26 +1465,26 @@ func (a *Cache) updateColumnsInMatchEntry(entry *cache.Entry, match *RecordMatch
 			return reader.err
 		}
 		if reader.reader != nil {
+			found++
 			multiReader.AddReader(reader.reader)
 			if allowPartial {
 				coverage.Values = append(coverage.Values, values[i])
 			}
-		} else {
-			childRowMiss = true
 		}
 	}
-	if childRowMiss && (scalarComposite || populationGeneration != "") && (!allowPartial || len(coverage.Values) == 0) {
-		_ = multiReader.Close()
-		return nil
-	}
-	if childRowMiss {
+	if found < len(readers) {
 		a.logWarmupFailure(matcher.By, warmupURL, markerKey, "child_row_miss")
+		// A missing group may have been evicted; it is not a proven empty result.
+		if !allowPartial || found == 0 {
+			_ = multiReader.Close()
+			return nil
+		}
 	}
 
 	entry.SetReader(multiReader, multiReader)
 
 	stats.Type = cache.TypeReadMulti
-	stats.RecordsCounter = counter
+	stats.RecordsCounter = found
 	stats.Key = match.keyValue
 	return nil
 }

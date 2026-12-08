@@ -51,11 +51,12 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 		return err
 	}
 	var coverage *cache.IndexCoverage
+	stats := &cache.Stats{}
 	lookup := func(cacheOnly bool, ids ...any) ([]coverageRow, error) {
 		t.Helper()
 		sql := identity + " WHERE campaign_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
 		matcher := &cache.ParmetrizedQuery{SQL: sql, IdentitySQL: identity, By: "campaign_id", In: ids, Coverage: coverage}
-		reader, err := read.New(ctx, db.DB, sql, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheOnly(cacheOnly))
+		reader, err := read.New(ctx, db.DB, sql, func() any { return &coverageRow{} }, read.WithCache(native), read.WithInMatcher(matcher), read.WithCacheOnly(cacheOnly), read.WithCacheStats(stats))
 		require.NoError(t, err)
 		var result []coverageRow
 		err = reader.QueryAll(ctx, func(v any) error { result = append(result, *v.(*coverageRow)); return nil }, ids...)
@@ -86,6 +87,7 @@ func testSelectedPopulation(t *testing.T, native *Cache) {
 	require.Equal(t, "campaign_id", coverage.Column)
 	require.NotEmpty(t, coverage.Generation)
 	require.Equal(t, []any{8, 7}, coverage.Values, "8 is covered with zero rows; 9 is unpublished")
+	require.Equal(t, 2, stats.RecordsCounter)
 	previousGeneration := coverage.Generation
 	rows, err = lookup(true, 9)
 	require.ErrorIs(t, err, cache.ErrMiss)
